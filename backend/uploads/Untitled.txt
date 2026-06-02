@@ -1,0 +1,5 @@
+AWS Lambda is a serverless compute service.
+
+Lambda automatically runs your code without managing servers.
+
+Lambda is commonly used with S3, EventBridge, API Gateway and DynamoDB.
