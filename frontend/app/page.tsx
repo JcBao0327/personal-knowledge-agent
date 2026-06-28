@@ -4,6 +4,22 @@ import { useEffect, useRef, useState } from "react";
 import { Send } from "lucide-react";
 import FileUpload from "./components/FileUpload";
 
+type Message = {
+  role: "user" | "ai" | "thinking";
+  content: string;
+};
+
+type Session = {
+  session_id: string;
+  title?: string;
+  created_at?: string;
+};
+
+type ChatHistoryItem = {
+  user_message: string;
+  ai_response: string;
+};
+
 export default function Home() {
   const [messages, setMessages] = useState<Message[]>([
     {
@@ -16,7 +32,13 @@ export default function Home() {
   const [input, setInput] = useState("");
   const [darkMode, setDarkMode] = useState(true);
   const [loading, setLoading] = useState(false);
-  const [sessionId, setSessionId] = useState<string | null>(null);
+  const [sessionId, setSessionId] = useState<string | null>(() => {
+    if (typeof window === "undefined") {
+      return null;
+    }
+
+    return window.localStorage.getItem("session_id");
+  });
   const [sessions, setSessions] = useState<Session[]>([]);
   const bottomRef = useRef<HTMLDivElement | null>(null);
 
@@ -51,10 +73,11 @@ export default function Home() {
 
       if (data.success) {
         setSessionId(selectedSessionId);
+        localStorage.setItem("session_id", selectedSessionId);
 
         const historyMessages: Message[] = [];
 
-        data.messages.forEach((item: any) => {
+        data.messages.forEach((item: ChatHistoryItem) => {
           historyMessages.push({
             role: "user",
             content: item.user_message,
@@ -72,42 +95,111 @@ export default function Home() {
       console.error("Failed to load history", error);
     }
   }
-
   async function handleSend() {
     if (!input.trim() || loading) return;
 
     const userMessage = input.trim();
 
-    setMessages((prev) => [...prev, { role: "user", content: userMessage }]);
-
     setInput("");
     setLoading(true);
 
+    setMessages((prev) => [
+      ...prev,
+      { role: "user", content: userMessage },
+      { role: "thinking", content: "" },
+      { role: "ai", content: "" },
+    ]);
+
     try {
-      const res = await fetch("http://127.0.0.1:8000/chat", {
+      const storedSessionId = sessionId || localStorage.getItem("session_id");
+
+      const res = await fetch("http://127.0.0.1:8000/agent/chat/stream", {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
         },
         body: JSON.stringify({
           message: userMessage,
-          session_id: sessionId,
+          session_id: storedSessionId,
         }),
       });
 
-      const data = await res.json();
+      const reader = res.body?.getReader();
 
-      setMessages((prev) => [
-        ...prev,
-        {
-          role: "ai",
-          content:
-            data.ai_response ||
-            data.response ||
-            "I couldn't find relevant information in your uploaded documents. Can you please provide more details or ask something else?",
-        },
-      ]);
-      loadSessions();
+      if (!reader) {
+        throw new Error("No response stream");
+      }
+
+      const decoder = new TextDecoder();
+      let buffer = "";
+
+      while (true) {
+        const { done, value } = await reader.read();
+
+        if (done) break;
+
+        buffer += decoder.decode(value, { stream: true });
+
+        const lines = buffer.split("\n");
+        buffer = lines.pop() || "";
+
+        for (const line of lines) {
+          if (!line.startsWith("data: ")) continue;
+
+          const jsonText = line.replace("data: ", "").trim();
+
+          if (!jsonText) continue;
+
+          const data = JSON.parse(jsonText);
+
+          if (data.type === "session") {
+            setSessionId(data.session_id);
+            localStorage.setItem("session_id", data.session_id);
+          }
+
+          if (data.type === "thinking") {
+            console.log("THINKING DATA:", data);
+            setMessages((prev) => {
+              const updated = [...prev];
+
+              const thinkingIndex = updated.findLastIndex(
+                (msg) => msg.role === "thinking",
+              );
+
+              if (thinkingIndex !== -1) {
+                updated[thinkingIndex] = {
+                  ...updated[thinkingIndex],
+                  content:
+                    updated[thinkingIndex].content + `• ${data.message}\n`,
+                };
+              }
+
+              return updated;
+            });
+          }
+
+          if (data.type === "answer") {
+            setMessages((prev) => {
+              const updated = [...prev];
+
+              const aiIndex = updated.findLastIndex((msg) => msg.role === "ai");
+
+              if (aiIndex !== -1) {
+                updated[aiIndex] = {
+                  ...updated[aiIndex],
+                  content: updated[aiIndex].content + data.message,
+                };
+              }
+
+              return updated;
+            });
+          }
+
+          if (data.type === "done") {
+            loadSessions();
+          }
+        }
+      }
     } catch (error) {
       setMessages((prev) => [
         ...prev,
@@ -147,22 +239,7 @@ export default function Home() {
 
         <button
           onClick={() => {
-            setSessionId(null);
-            setMessages([
-              {
-                role: "ai",
-                content:
-                  "Hi, I am your Personal Knowledge Agent. How can I help you today?",
-              },
-            ]);
-          }}
-          className={"mt-8"}
-        >
-          New Chat
-        </button>
-
-        <button
-          onClick={() => {
+            localStorage.removeItem("session_id");
             setSessionId(null);
             setMessages([
               {
@@ -215,26 +292,49 @@ export default function Home() {
 
         <div className="flex-1 overflow-y-auto px-4 py-6">
           <div className="mx-auto max-w-3xl space-y-4">
-            {messages.map((msg, index) => (
-              <div
-                key={index}
-                className={`flex ${
-                  msg.role === "user" ? "justify-end" : "justify-start"
-                }`}
-              >
+            {messages.map((msg, index) => {
+              if (msg.role === "thinking") {
+                return (
+                  <details
+                    key={index}
+                    className={`rounded-2xl border p-4 text-sm ${
+                      darkMode
+                        ? "border-zinc-700 bg-zinc-900 text-zinc-100"
+                        : "border-zinc-200 bg-zinc-50 text-zinc-800"
+                    }`}
+                  >
+                    <summary className="cursor-pointer font-semibold">
+                      Agent Thinking
+                    </summary>
+
+                    <div className="mt-3 whitespace-pre-line">
+                      {msg.content}
+                    </div>
+                  </details>
+                );
+              }
+
+              return (
                 <div
-                  className={`max-w-[78%] rounded-3xl px-5 py-3 text-sm leading-7 shadow-md transition-all ${
-                    msg.role === "user"
-                      ? "bg-blue-600 text-white"
-                      : darkMode
-                        ? "border border-zinc-700 bg-zinc-800 text-zinc-100"
-                        : "border border-zinc-200 bg-white text-zinc-900"
+                  key={index}
+                  className={`flex ${
+                    msg.role === "user" ? "justify-end" : "justify-start"
                   }`}
                 >
-                  {msg.content}
+                  <div
+                    className={`max-w-[78%] rounded-3xl px-5 py-3 text-sm leading-7 shadow-md transition-all ${
+                      msg.role === "user"
+                        ? "bg-blue-600 text-white"
+                        : darkMode
+                          ? "border border-zinc-700 bg-zinc-800 text-zinc-100"
+                          : "border border-zinc-200 bg-white text-zinc-900"
+                    }`}
+                  >
+                    {msg.content}
+                  </div>
                 </div>
-              </div>
-            ))}
+              );
+            })}
 
             {loading && (
               <div className="flex justify-start">
